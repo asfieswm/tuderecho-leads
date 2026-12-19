@@ -15,14 +15,23 @@ from google.oauth2.service_account import Credentials
 # Google / GSpread helpers
 # =========================
 
-SCOPES = [
-    "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive",
-]
+# Con el ID (o la URL) de la hoja basta el permiso de Sheets.
+# Abrirla por nombre obliga a buscar en Drive y requiere el permiso amplio.
+SCOPES_MINIMOS = ["https://www.googleapis.com/auth/spreadsheets"]
+SCOPES_POR_NOMBRE = SCOPES_MINIMOS + ["https://www.googleapis.com/auth/drive"]
+
+
+def _sheet_id(ref: str) -> str:
+    """Devuelve el ID si ref es un ID o una URL de Google Sheets; si es un nombre, ''."""
+    ref = (ref or "").strip()
+    m = re.search(r"docs\.google\.com/spreadsheets/(?:u/\d+/)?d/([A-Za-z0-9_-]+)", ref)
+    if m:
+        return m.group(1)
+    return ref if re.fullmatch(r"[A-Za-z0-9_-]{40,}", ref) else ""
 
 # cache por proceso (gunicorn worker / rq worker)
-# Al inicio del archivo, junto a _GSPREAD_CLIENT
-_GSPREAD_CLIENT = None
+# Al inicio del archivo, junto a _GSPREAD_CLIENTS
+_GSPREAD_CLIENTS: Dict[bool, Any] = {}    # clave: ¿se abre por nombre?
 _SPREADSHEET_CACHE: Dict[str, Any] = {}   # ← AGREGAR
 _SPREADSHEET_CACHE_TS: Dict[str, float] = {}  # ← AGREGAR
 _SHEET_CACHE_TTL = 120  # segundos         # ← AGREGAR
@@ -184,28 +193,33 @@ def _load_service_account_info() -> Dict[str, Any]:
     )
 
 
-def get_gspread_client():
-    global _GSPREAD_CLIENT
-    if _GSPREAD_CLIENT is not None:
-        return _GSPREAD_CLIENT
+def get_gspread_client(por_nombre: bool = False):
+    if por_nombre in _GSPREAD_CLIENTS:
+        return _GSPREAD_CLIENTS[por_nombre]
 
     info = _load_service_account_info()
-    creds = Credentials.from_service_account_info(info, scopes=SCOPES)
-    _GSPREAD_CLIENT = gspread.authorize(creds)
-    return _GSPREAD_CLIENT
+    scopes = SCOPES_POR_NOMBRE if por_nombre else SCOPES_MINIMOS
+    creds = Credentials.from_service_account_info(info, scopes=scopes)
+    _GSPREAD_CLIENTS[por_nombre] = gspread.authorize(creds)
+    return _GSPREAD_CLIENTS[por_nombre]
 
 
 def open_spreadsheet(sheet_name: str):
+    """sheet_name (GOOGLE_SHEET_NAME) acepta el ID, la URL o el nombre de la hoja."""
     if not sheet_name:
         raise RuntimeError("Falta GOOGLE_SHEET_NAME.")
-    gc = get_gspread_client()
+    sheet_id = _sheet_id(sheet_name)
+    gc = get_gspread_client(por_nombre=not sheet_id)
     
     now = time.time()
     if sheet_name in _SPREADSHEET_CACHE:
         if now - _SPREADSHEET_CACHE_TS[sheet_name] < _SHEET_CACHE_TTL:
             return _SPREADSHEET_CACHE[sheet_name]
     
-    sh = with_backoff(gc.open, sheet_name)
+    if sheet_id:
+        sh = with_backoff(gc.open_by_key, sheet_id)
+    else:
+        sh = with_backoff(gc.open, sheet_name)
     _SPREADSHEET_CACHE[sheet_name] = sh
     _SPREADSHEET_CACHE_TS[sheet_name] = now
     return sh
